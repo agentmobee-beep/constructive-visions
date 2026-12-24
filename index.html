@@ -797,7 +797,7 @@ body.listen-open{overflow:hidden}
       <i>“मुझे मिस्त्री चाहिए, Thanamandi mein, aaj”</i><br>
       <i>“Main mistri hoon, aaj available hoon, 5 kilometer ke andar kaam karunga”</i></p>
     <div class="listen-fallback" id="listenFallback" hidden>
-      <p id="listenFallbackText">Is phone/browser mein mic nahi chal raha. Chrome mein kholein ya yahan likh dein.</p>
+      <p id="listenFallbackText">Mic permission nahi mili. Upar wala chhota bubble/overlay band karke phir mic dabayein, ya neeche likh kar batayein.</p>
       <div class="voice-type">
         <input id="listenText" type="text" autocomplete="off" placeholder="Yahan likh kar batayein…">
         <button class="btn btn-gold" type="button" id="listenGo">Samjho →</button>
@@ -807,7 +807,7 @@ body.listen-open{overflow:hidden}
         <button type="button" data-listen-example="main plumber hoon aaj available hoon 5 kilometer ke andar">“Main plumber hoon, aaj available hoon, 5 kilometer ke andar”</button>
         <button type="button" data-listen-example="mujhe painter chahiye Rajouri mein kal subah">“Mujhe painter chahiye Rajouri mein kal subah”</button>
       </div>
-      <p class="listen-small">Mic ke liye ye website <b>Chrome</b> browser mein kholein aur mic ki ijazat (Allow) dein. Kuch apps ke andar khuli website mein mic band hota hai — tab upar likh kar ya namuna baat tap karke kaam ho jayega.</p>
+      <p class="listen-small">Bubble/overlay band karne ke baad upar wala mic ek baar phir dabayein. Tab tak likh kar ya namuna baat tap karke kaam ho jayega.</p>
     </div>
     <button class="listen-stop" type="button" id="listenStop">■ Roko / Stop</button>
   </div>
@@ -1474,19 +1474,24 @@ function renderNameStep(){
   wireBack();
 }
 
-/* voice note: record + listen on this phone only; send as Instagram voice note */
-var recorder=null, recChunks=[];
+/* voice note: record + listen on this phone only; send as Instagram voice note.
+   One getUserMedia per tap, never auto-retried (same rule as the mic flow). */
+var recorder=null, recChunks=[], recStarting=false;
 function wireVoice(){
   var btn=document.getElementById("recBtn");
   if(!btn)return;
   btn.addEventListener("click",function(){
     var out=document.getElementById("recOut");
     if(recorder&&recorder.state==="recording"){recorder.stop();return}
+    if(recStarting)return; /* permission already being asked for this tap */
     if(!navigator.mediaDevices||!window.MediaRecorder){
       out.innerHTML='<p style="margin-top:14px">Is phone par record nahi ho raha. Koi baat nahi — Instagram chat kholo aur wahan mic dabaa kar voice note bhej do.</p>';
       return;
     }
+    recStarting=true;
+    btn.innerHTML=icon("mic")+" Mic khul raha hai…";
     navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+      recStarting=false;
       recChunks=[];
       recorder=new MediaRecorder(stream);
       recorder.ondataavailable=function(e){if(e.data.size)recChunks.push(e.data)};
@@ -1500,7 +1505,9 @@ function wireVoice(){
       btn.innerHTML='<span class="rec-dot"></span> Bol rahe ho… rokne ke liye tap karo';
       out.innerHTML="";
     }).catch(function(){
-      out.innerHTML='<p style="margin-top:14px">Mic ki ijazat nahi mili. Koi baat nahi — Instagram chat mein voice note bhej dena.</p>';
+      recStarting=false;
+      btn.innerHTML=icon("mic")+" Bolna shuru karo";
+      out.innerHTML='<p style="margin-top:14px">Mic permission nahi mili. Upar wala chhota bubble/overlay band karke phir dabayein, ya Instagram chat mein voice note bhej dein.</p>';
     });
   });
 }
@@ -2016,62 +2023,136 @@ function handleVoiceText(text){
   renderVoiceResult();
   voicePanel.scrollIntoView({behavior:"smooth",block:"start"});
 }
-/* --- Google/YouTube-style voice search: tap mic -> listening overlay --- */
+/* --- Google/YouTube-style voice search: tap mic -> listening overlay ---
+   Mic permission rule: ONE attempt per mic tap. Speech recognition alone
+   asks for the mic (no getUserMedia here, so no second prompt), nothing
+   ever auto-retries, and any block/denial lands on the typing fallback. */
 var listenOverlay=document.getElementById("listenOverlay"),
+    listenTitle=document.getElementById("listenTitle"),
+    listenHindi=document.querySelector(".listen-hindi"),
     listenLive=document.getElementById("listenLive"),
     listenStatus=document.getElementById("listenStatus"),
     listenFallback=document.getElementById("listenFallback"),
     listenFallbackText=document.getElementById("listenFallbackText"),
     listenText=document.getElementById("listenText");
-var vFinalText="",vInterimText="",vRetried=false,vRetryPending=false,
-    vStopRequested=false,vCancelRequested=false,vFallbackShown=false;
+var MIC_BLOCKED_MSG="Mic permission nahi mili. Upar wala chhota bubble/overlay band karke phir mic dabayein, ya neeche likh kar batayein.";
+var vFinalText="",vInterimText="",vFallbackShown=false;
+/* vAttempt identifies the current mic tap; bumping it makes every callback
+   from an older attempt a no-op. vMicState: idle | starting | listening. */
+var vAttempt=0,vMicState="idle",vStartCalled=false,vStopTimer=null;
 
 function setListeningUI(on){
   listenOverlay.classList.toggle("listening",!!on);
 }
-function showListenFallback(msg){
-  vFallbackShown=true;vRetryPending=false;setListeningUI(false);
-  if(msg)listenFallbackText.textContent=msg;
+function setListenTitle(main,hindi){
+  listenTitle.textContent=main;
+  if(listenHindi)listenHindi.textContent=hindi;
+}
+function showListenFallback(msg,title){
+  vFallbackShown=true;vMicState="idle";vListening=false;setListeningUI(false);
+  setListenTitle(title||"Mic nahi chala","माइक नहीं चला");
+  listenFallbackText.textContent=msg;
   listenFallback.hidden=false;
   listenStatus.textContent="Koi baat nahi — neeche likh dein ya namuna baat par tap karo.";
-  voiceStatus.textContent=listenFallbackText.textContent;
+  voiceStatus.textContent=msg;
+  if(listenFallback.scrollIntoView)listenFallback.scrollIntoView({block:"nearest"});
 }
-function openListen(){
-  listenOverlay.hidden=false;
-  document.body.classList.add("listen-open");
-  listenFallback.hidden=true;vFallbackShown=false;
-  vFinalText="";vInterimText="";vRetried=false;vRetryPending=false;
-  vStopRequested=false;vCancelRequested=false;
-  listenLive.textContent="";listenText.value="";
-  listenStatus.textContent="Sun raha hoon… boliye";
-  startRecognition();
+/* Fully stop any recognition / pending permission attempt and make its
+   late callbacks harmless. Safe to call in any state. */
+function cancelRecognition(){
+  vAttempt++;
+  if(vStopTimer){clearTimeout(vStopTimer);vStopTimer=null}
+  var rec=recognition;recognition=null;
+  vListening=false;vMicState="idle";vStartCalled=false;setListeningUI(false);
+  if(rec){try{rec.abort()}catch(e){}}
 }
 function closeListen(){
   listenOverlay.hidden=true;
   document.body.classList.remove("listen-open");
   setListeningUI(false);
 }
+function closeListenAndCancel(){
+  cancelRecognition();
+  closeListen();
+}
 function finishListen(){
   var heard=(vFinalText||vInterimText||"").trim();
+  cancelRecognition();
   closeListen();
   if(heard)handleVoiceText(heard);
 }
-function startRecognition(){
-  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!SR){
-    showListenFallback("Is phone/browser mein mic nahi chal raha. Chrome mein kholein ya yahan likh dein.");
+function beginMicAttempt(){
+  /* One user tap = one attempt. Reset, then ask exactly once. */
+  vFinalText="";vInterimText="";vStartCalled=false;vFallbackShown=false;
+  listenFallback.hidden=true;
+  listenLive.textContent="";
+  setListenTitle("Bol kar batayein","बोल कर बताइए");
+  listenStatus.textContent="Mic khul raha hai… ijazat (Allow) maange to Allow dabayein.";
+  vMicState="starting";
+  var token=++vAttempt;
+  requestMicOnce(token);
+}
+function openListen(){
+  if(!listenOverlay.hidden){
+    /* Overlay already open (double tap / second mic button): never start
+       a second attempt. The user taps the mic inside, types, or closes. */
     return;
   }
-  recognition=new SR();
-  recognition.lang="hi-IN";
-  recognition.interimResults=true;
-  recognition.continuous=false;
-  recognition.maxAlternatives=1;
-  recognition.onstart=function(){
-    vListening=true;vRetryPending=false;setListeningUI(true);
+  listenOverlay.hidden=false;
+  document.body.classList.add("listen-open");
+  listenText.value="";
+  beginMicAttempt();
+}
+function requestMicOnce(token){
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){
+    if(token===vAttempt)
+      showListenFallback("Is phone/browser mein mic nahi chal raha. Neeche likh kar batayein, ya namuna baat par tap karo.");
+    return;
+  }
+  /* If the mic is already known to be denied, do not ask again at all —
+     asking is what loops against Android's overlay block. The query
+     itself never shows a prompt. */
+  if(navigator.permissions&&navigator.permissions.query){
+    var queried;
+    try{queried=navigator.permissions.query({name:"microphone"})}catch(e){queried=null}
+    if(queried&&queried.then){
+      queried.then(function(state){
+        if(token!==vAttempt||listenOverlay.hidden)return; /* stopped/closed meanwhile */
+        if(state&&state.state==="denied")showListenFallback(MIC_BLOCKED_MSG,"Mic permission nahi mili");
+        else startRecognitionOnce(token);
+      },function(){
+        if(token===vAttempt&&!listenOverlay.hidden)startRecognitionOnce(token);
+      });
+      return;
+    }
+  }
+  startRecognitionOnce(token);
+}
+function startRecognitionOnce(token){
+  /* Hard guard: recognition.start() runs at most once per mic tap. */
+  if(token!==vAttempt||listenOverlay.hidden||vMicState!=="starting"||vStartCalled)return;
+  vStartCalled=true;
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  var rec;
+  try{rec=new SR()}catch(e){
+    showListenFallback("Is phone/browser mein mic nahi chal raha. Neeche likh kar batayein, ya namuna baat par tap karo.");
+    return;
+  }
+  recognition=rec;
+  rec.lang="hi-IN";
+  rec.interimResults=true;
+  rec.continuous=false;
+  rec.maxAlternatives=1;
+  function current(){return token===vAttempt&&recognition===rec&&!listenOverlay.hidden}
+  rec.onstart=function(){
+    if(!current()){try{rec.abort()}catch(e){}return}
+    vListening=true;vMicState="listening";setListeningUI(true);
+    setListenTitle("Sun raha hoon… boliye","सुन रहा हूँ… बोलिए");
     listenStatus.textContent="Sun raha hoon… boliye — rokne ke liye mic ya Roko dabao.";
   };
-  recognition.onresult=function(ev){
+  rec.onresult=function(ev){
+    if(!current())return;
     var interim="";
     for(var i=ev.resultIndex;i<ev.results.length;i++){
       if(ev.results[i].isFinal)vFinalText+=ev.results[i][0].transcript;
@@ -2085,66 +2166,71 @@ function startRecognition(){
       voiceText.value=heard;
     }
   };
-  recognition.onerror=function(ev){
-    vListening=false;setListeningUI(false);
-    if(vCancelRequested||ev.error==="aborted")return;
-    if(ev.error==="no-speech"&&!vRetried&&!vStopRequested&&!vFinalText.trim()){
-      vRetried=true;vRetryPending=true;
-      listenStatus.textContent="Awaaz sunai nahi di — phir boliye, paas se bolo…";
-      setTimeout(function(){
-        if(!listenOverlay.hidden&&!vCancelRequested&&!vStopRequested)startRecognition();
-      },450);
-    }else if(ev.error==="not-allowed"||ev.error==="service-not-allowed"){
-      showListenFallback("Mic ki ijazat nahi mili, is liye mic nahi chal raha. Chrome mein khol kar mic ko Allow karein, ya yahan likh dein.");
-    }else if(ev.error==="no-speech"){
-      showListenFallback("Awaaz sunai nahi di. Mic phir dabaa kar bolo, ya yahan likh dein.");
+  rec.onerror=function(ev){
+    if(!current())return;
+    /* Stop here. No retry, no second permission ask — whatever the error.
+       Invalidate first so the onend that follows cannot do anything. */
+    vAttempt++;recognition=null;vListening=false;vMicState="idle";setListeningUI(false);
+    var err=ev&&ev.error;
+    if(err==="not-allowed"||err==="service-not-allowed"||err==="aborted"||err==="audio-capture"){
+      showListenFallback(MIC_BLOCKED_MSG,"Mic permission nahi mili");
+    }else if(err==="no-speech"){
+      showListenFallback("Awaaz sunai nahi di. Mic phir dabaa kar bolo, ya neeche likh kar batayein.","Awaaz sunai nahi di");
     }else{
-      showListenFallback("Is phone/browser mein mic nahi chal raha. Chrome mein kholein ya yahan likh dein.");
+      showListenFallback("Mic abhi nahi chal raha. Neeche likh kar batayein, ya thodi der baad mic phir dabayein.");
     }
   };
-  recognition.onend=function(){
-    vListening=false;setListeningUI(false);
-    if(vCancelRequested)return;
-    if(vFinalText.trim()||(vStopRequested&&vInterimText.trim())){finishListen();return}
-    if(vRetryPending||vFallbackShown)return;
-    if(!listenOverlay.hidden)
-      showListenFallback("Awaaz samajh nahi aayi. Mic phir dabaa kar bolo, ya yahan likh dein.");
+  rec.onend=function(){
+    if(!current())return;
+    if(vStopTimer){clearTimeout(vStopTimer);vStopTimer=null}
+    recognition=null;vListening=false;vMicState="idle";setListeningUI(false);
+    if((vFinalText||vInterimText).trim()){finishListen();return}
+    if(!vFallbackShown)
+      showListenFallback("Awaaz sunai nahi di. Mic phir dabaa kar bolo, ya neeche likh kar batayein.","Awaaz sunai nahi di");
   };
-  try{recognition.start()}catch(e){
-    showListenFallback("Is phone/browser mein mic nahi chal raha. Chrome mein kholein ya yahan likh dein.");
+  try{rec.start()}catch(e){
+    if(!current())return;
+    vAttempt++;recognition=null;vListening=false;vMicState="idle";setListeningUI(false);
+    showListenFallback(MIC_BLOCKED_MSG,"Mic permission nahi mili");
   }
 }
 function stopAndProcess(){
-  vStopRequested=true;vRetryPending=false;
-  if(recognition&&vListening){try{recognition.stop()}catch(e){finishListen()}}
-  else finishListen();
+  if(vMicState==="listening"&&recognition){
+    /* Permission already granted and mic live: stop gracefully so the last
+       words arrive, but force-finish if onend never comes. This never
+       re-asks for permission. */
+    var token=vAttempt;
+    listenStatus.textContent="Rok rahe hain…";
+    try{recognition.stop()}catch(e){finishListen();return}
+    if(vStopTimer)clearTimeout(vStopTimer);
+    vStopTimer=setTimeout(function(){
+      vStopTimer=null;
+      if(token===vAttempt&&!listenOverlay.hidden)finishListen();
+    },1500);
+    return;
+  }
+  /* Permission still pending (or idle): abort the attempt outright so no
+     prompt can appear or linger after Roko, then close. */
+  finishListen();
 }
 voiceMic.addEventListener("click",openListen);
 document.getElementById("barMic").addEventListener("click",openListen);
 document.getElementById("listenMic").addEventListener("click",function(){
-  if(vListening)stopAndProcess();
-  else{
-    vRetried=false;vStopRequested=false;vCancelRequested=false;
-    listenFallback.hidden=true;vFallbackShown=false;
-    listenStatus.textContent="Sun raha hoon… boliye";
-    startRecognition();
-  }
+  if(vMicState==="starting"||vMicState==="listening")stopAndProcess();
+  else beginMicAttempt(); /* deliberate new tap after fallback: one new attempt */
 });
 document.getElementById("listenStop").addEventListener("click",stopAndProcess);
-document.getElementById("listenClose").addEventListener("click",function(){
-  vCancelRequested=true;vRetryPending=false;
-  if(recognition&&vListening){try{recognition.abort()}catch(e){}}
-  vListening=false;closeListen();
-});
+document.getElementById("listenClose").addEventListener("click",closeListenAndCancel);
 listenOverlay.addEventListener("click",function(e){
-  if(e.target===listenOverlay)document.getElementById("listenClose").click();
+  if(e.target===listenOverlay)closeListenAndCancel();
 });
 document.addEventListener("keydown",function(e){
-  if(e.key==="Escape"&&!listenOverlay.hidden)document.getElementById("listenClose").click();
+  if(e.key==="Escape"&&!listenOverlay.hidden)closeListenAndCancel();
 });
 function submitListenText(text){
   var clean=String(text||"").trim();
   if(!clean){listenStatus.textContent="Pehle likho — jaise “mujhe mistri chahiye Thanamandi mein aaj”.";return}
+  cancelRecognition();
   closeListen();handleVoiceText(clean);
 }
 document.getElementById("listenGo").addEventListener("click",function(){submitListenText(listenText.value)});
